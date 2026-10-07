@@ -1,0 +1,5 @@
+mcp[cli]
+python-telegram-bot
+python-dotenv
+pytest
+anyio

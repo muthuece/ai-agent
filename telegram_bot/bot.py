@@ -14,9 +14,18 @@ from telegram.ext import (
     filters,
 )
 
-from agent.formatting import format_pi_status
+from agent.formatting import (
+    fit_message,
+    format_file,
+    format_file_list,
+    format_git_log,
+    format_git_status,
+    format_listing,
+    format_pi_status,
+    unwrap,
+)
 from agent.llm_agent import AgentError, ask_agent
-from agent.mcp_client import call_system_tool
+from agent.mcp_client import MCPToolError, call_system_tool, call_tool
 
 
 load_dotenv()
@@ -54,7 +63,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Hello! Raspberry Pi 5 AI Agent is online.\n\n"
         "Commands:\n"
         "/ping - check the bot is alive\n"
-        "/status - Raspberry Pi health (via MCP)\n\n"
+        "/status - Raspberry Pi health (via MCP)\n"
+        "/gitstatus [repo] - branch and changed files\n"
+        "/gitlog [count] - recent commits\n"
+        "/gitdiff - summary of uncommitted changes\n"
+        "/ls [folder] - list a folder\n"
+        "/cat <file> - show a text file\n"
+        "/find <pattern> [folder] - find files, e.g. /find *.py\n\n"
+        "Paths are relative to the project folder.\n\n"
         "Or just ask, e.g. \"How hot is the Pi?\""
     )
 
@@ -91,6 +107,102 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     await update.message.reply_text(format_pi_status(result))
+
+
+async def run_tool(
+    update: Update,
+    server: str,
+    tool: str,
+    arguments: dict,
+    formatter,
+) -> None:
+    """Shared path for commands that call one MCP tool and format the result."""
+
+    if not is_authorized(update):
+        logger.warning(
+            "Denied %s for user %s",
+            tool,
+            update.effective_user.id if update.effective_user else None,
+        )
+        await update.message.reply_text("Access denied.")
+        return
+
+    logger.info("Calling MCP %s.%s %s", server, tool, arguments)
+
+    try:
+        result = await asyncio.wait_for(
+            call_tool(server, tool, arguments),
+            timeout=MCP_TIMEOUT_SECONDS,
+        )
+    except MCPToolError as error:
+        # Our own tools' messages (e.g. "outside the approved folders").
+        await update.message.reply_text(fit_message(f"⚠️ {error}"))
+        return
+    except Exception:
+        logger.exception("%s.%s failed", server, tool)
+        await update.message.reply_text(f"{tool} failed. Check the bot log.")
+        return
+
+    await update.message.reply_text(formatter(unwrap(result)))
+
+
+async def gitstatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    repo = context.args[0] if context.args else "."
+    await run_tool(update, "git", "git_status", {"repo": repo}, format_git_status)
+
+
+async def gitlog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    limit = 10
+
+    if context.args and context.args[0].isdigit():
+        limit = int(context.args[0])
+
+    await run_tool(update, "git", "git_log", {"limit": limit}, format_git_log)
+
+
+def _format_diff(diff: dict) -> str:
+    if not diff["stat"]:
+        return "No uncommitted (unstaged) changes."
+
+    return fit_message(f"Uncommitted changes:\n{diff['stat']}")
+
+
+async def gitdiff(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await run_tool(update, "git", "git_diff", {}, _format_diff)
+
+
+async def ls(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    path = context.args[0] if context.args else "."
+    await run_tool(
+        update, "filesystem", "list_directory", {"path": path}, format_listing
+    )
+
+
+async def cat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Usage: /cat <file>, e.g. /cat README.md")
+        return
+
+    await run_tool(
+        update,
+        "filesystem",
+        "read_text_file",
+        {"path": context.args[0], "max_bytes": 3500},
+        format_file,
+    )
+
+
+async def find(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Usage: /find <pattern> [folder], e.g. /find *.py")
+        return
+
+    arguments = {"pattern": context.args[0]}
+
+    if len(context.args) > 1:
+        arguments["path"] = context.args[1]
+
+    await run_tool(update, "filesystem", "find_files", arguments, format_file_list)
 
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -155,6 +267,12 @@ def main() -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("ping", ping))
     application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("gitstatus", gitstatus))
+    application.add_handler(CommandHandler("gitlog", gitlog))
+    application.add_handler(CommandHandler("gitdiff", gitdiff))
+    application.add_handler(CommandHandler("ls", ls))
+    application.add_handler(CommandHandler("cat", cat))
+    application.add_handler(CommandHandler("find", find))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
     )

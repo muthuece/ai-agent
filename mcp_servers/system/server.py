@@ -1,54 +1,138 @@
+
 import os
 import platform
 import shutil
 
+from pathlib import Path
+from pydantic import BaseModel
 from mcp.server import MCPServer
 
 
-mcp = MCPServer("Pi System Server")
+mcp = MCPServer(
+    "Pi System Server",
+    instructions="Provides read-only Raspberry Pi system health information."
+)
 
+
+# Structured response models
+
+class MemoryUsage(BaseModel):
+    total_mb: float
+    used_mb: float
+    available_mb: float
+    usage_percent: float
+
+
+class DiskUsage(BaseModel):
+    path: str
+    total_gb: float
+    used_gb: float
+    free_gb: float
+    usage_percent: float
+
+
+class PiStatus(BaseModel):
+    hostname: str
+    architecture: str
+    cpu_temperature_c: float | None
+    uptime_seconds: int
+    load_average_1m: float
+    load_average_5m: float
+    load_average_15m: float
+    memory: MemoryUsage
+    disk: DiskUsage
+
+
+# Internal helper functions
+
+def _read_cpu_temperature() -> float | None:
+    path = Path("/sys/class/thermal/thermal_zone0/temp")
+
+    try:
+        temperature = int(path.read_text().strip())
+        return round(temperature / 1000.0, 1)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_uptime() -> int:
+    uptime = Path("/proc/uptime").read_text().split()[0]
+    return int(float(uptime))
+
+
+def _read_memory_usage() -> MemoryUsage:
+    values = {}
+
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, value = line.split(":", 1)
+        values[key] = int(value.strip().split()[0])
+
+    total = values["MemTotal"]
+    available = values.get("MemAvailable", values["MemFree"])
+    used = max(0, total - available)
+
+    return MemoryUsage(
+        total_mb=round(total / 1024, 2),
+        used_mb=round(used / 1024, 2),
+        available_mb=round(available / 1024, 2),
+        usage_percent=round(used / total * 100, 2)
+    )
+
+
+def _read_disk_usage() -> DiskUsage:
+    usage = shutil.disk_usage("/")
+
+    return DiskUsage(
+        path="/",
+        total_gb=round(usage.total / (1024 ** 3), 2),
+        used_gb=round(usage.used / (1024 ** 3), 2),
+        free_gb=round(usage.free / (1024 ** 3), 2),
+        usage_percent=round(
+            usage.used / usage.total * 100, 2
+        )
+    )
+
+
+# MCP tools
 
 @mcp.tool()
 def get_cpu_temperature() -> float | None:
-    """Return CPU temperature in Celsius when available."""
+    """Get Raspberry Pi CPU temperature in Celsius."""
 
-    thermal_path = "/sys/class/thermal/thermal_zone0/temp"
+    return _read_cpu_temperature()
 
-    try:
-        with open(thermal_path, "r", encoding="utf-8") as file:
-            value = int(file.read().strip())
 
-        return round(value / 1000.0, 1)
+@mcp.tool()
+def get_memory_usage() -> MemoryUsage:
+    """Get Raspberry Pi RAM utilization."""
 
-    except (FileNotFoundError, ValueError):
-        return None
+    return _read_memory_usage()
 
-def get_pi_status() -> dict:
-    """Return basic Raspberry Pi system status."""
 
-    load_1, load_5, load_15 = os.getloadavg()
+@mcp.tool()
+def get_disk_usage() -> DiskUsage:
+    """Get root filesystem disk utilization."""
 
-    memory = shutil.disk_usage("/")
+    return _read_disk_usage()
 
-    with open("/proc/uptime", "r", encoding="utf-8") as file:
-        uptime_seconds = int(float(file.readline().split()[0]))
 
-    return {
-        "hostname": platform.node(),
-        "platform": platform.platform(),
-        "architecture": platform.machine(),
-        "load_average": {
-            "1_min": load_1,
-            "5_min": load_5,
-            "15_min": load_15,
-        },
-        "root_disk": {
-            "total_bytes": memory.total,
-            "used_bytes": memory.used,
-            "free_bytes": memory.free,
-        },
-        "uptime_seconds": uptime_seconds,
-    }
+@mcp.tool()
+def get_pi_status() -> PiStatus:
+    """Get overall Raspberry Pi system health information."""
+
+    load = os.getloadavg()
+
+    return PiStatus(
+        hostname=platform.node(),
+        architecture=platform.machine(),
+        cpu_temperature_c=_read_cpu_temperature(),
+        uptime_seconds=_read_uptime(),
+        load_average_1m=round(load[0], 2),
+        load_average_5m=round(load[1], 2),
+        load_average_15m=round(load[2], 2),
+        memory=_read_memory_usage(),
+        disk=_read_disk_usage()
+    )
 
 
 if __name__ == "__main__":
